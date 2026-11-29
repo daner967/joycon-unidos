@@ -1,36 +1,82 @@
 package app.joyconunidos
 
 import android.app.Activity
+import android.content.ComponentName
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.hardware.input.InputManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.abs
+import rikka.shizuku.Shizuku
 
 /**
- * Paso 1: detector de controles.
- * Muestra qué controles ve Android y qué botones/sticks manda cada uno.
- * Todavía NO combina los Joy-Con: sirve para comprobar que los dos
- * aparecen a la vez y cómo se identifican.
+ * Paso 2: experimento del control virtual.
+ * Objetivo: comprobar si, con Shizuku, podemos crear un control virtual en tu teléfono.
+ * Si funciona, aparecerá en "Controles detectados" y reaccionará a la prueba.
  */
 class MainActivity : Activity(), InputManager.InputDeviceListener {
 
     private lateinit var inputManager: InputManager
+    private lateinit var statusText: TextView
     private lateinit var devicesText: TextView
     private lateinit var eventsText: TextView
     private val lines = ArrayDeque<String>()
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var service: IUserService? = null
+
+    private val userServiceArgs by lazy {
+        Shizuku.UserServiceArgs(ComponentName(packageName, VirtualPadService::class.java.name))
+            .daemon(false)
+            .processNameSuffix("pad")
+            .version(1)
+    }
+
+    private val permissionListener =
+        Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                status("Permiso de Shizuku concedido.")
+                bindService()
+            } else {
+                status("Permiso de Shizuku denegado.")
+            }
+        }
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            service = IUserService.Stub.asInterface(binder)
+            runOnUiThread { status("Servicio de Shizuku conectado. Sigue con el botón 2.") }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            service = null
+            runOnUiThread { status("Servicio de Shizuku desconectado.") }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         inputManager = getSystemService(InputManager::class.java)
+        Shizuku.addRequestPermissionResultListener(permissionListener)
 
-        val pad = (16 * resources.displayMetrics.density).toInt()
+        val margin = (16 * resources.displayMetrics.density).toInt()
 
+        statusText = TextView(this).apply {
+            textSize = 13f
+            text = "Pulsa el botón 1 para empezar."
+            setPadding(0, margin / 2, 0, margin / 2)
+        }
         devicesText = TextView(this).apply { textSize = 14f }
         eventsText = TextView(this).apply {
             textSize = 13f
@@ -40,10 +86,16 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
-            addView(title("Controles detectados"))
+            setPadding(margin, margin, margin, margin)
+            addView(title("Paso 2: control virtual"))
+            addView(button("1. Conectar con Shizuku") { connectShizuku() })
+            addView(button("2. Diagnóstico y crear control virtual") { createVirtualPad() })
+            addView(button("3. Probar: pulsar A y mover stick") { testVirtualPad() })
+            addView(button("4. Quitar control virtual") { removeVirtualPad() })
+            addView(statusText)
+            addView(title("Controles detectados").apply { setPadding(0, margin, 0, 0) })
             addView(devicesText)
-            addView(title("Eventos recientes").apply { setPadding(0, pad, 0, 0) })
+            addView(title("Eventos recientes").apply { setPadding(0, margin, 0, 0) })
             addView(eventsText)
         }
 
@@ -64,14 +116,97 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         inputManager.unregisterInputDeviceListener(this)
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        Shizuku.removeRequestPermissionResultListener(permissionListener)
+        if (service != null) {
+            try {
+                Shizuku.unbindUserService(userServiceArgs, connection, true)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     override fun onInputDeviceAdded(deviceId: Int) = refreshDevices()
     override fun onInputDeviceRemoved(deviceId: Int) = refreshDevices()
     override fun onInputDeviceChanged(deviceId: Int) = refreshDevices()
+
+    // ---- Shizuku y control virtual ----
+
+    private fun connectShizuku() {
+        if (!Shizuku.pingBinder()) {
+            status("Shizuku no está en ejecución. Ábrelo e inícialo primero.")
+            return
+        }
+        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            status("Pidiendo permiso a Shizuku…")
+            Shizuku.requestPermission(REQUEST_CODE)
+            return
+        }
+        bindService()
+    }
+
+    private fun bindService() {
+        if (service != null) {
+            status("Ya estás conectado. Sigue con el botón 2.")
+            return
+        }
+        Shizuku.bindUserService(userServiceArgs, connection)
+        status("Conectando con el servicio…")
+    }
+
+    private fun createVirtualPad() {
+        val s = service ?: return status("Primero pulsa el botón 1.")
+        try {
+            status(s.diagnose() + "\n" + s.createPad())
+        } catch (e: Exception) {
+            status("Error: ${e.message}")
+        }
+    }
+
+    private fun testVirtualPad() {
+        val s = service ?: return status("Primero pulsa el botón 1.")
+        try {
+            // Botón A pulsado y stick izquierdo a la derecha.
+            s.sendReport(0x0001, 0, 255, 128, 128, 128)
+            handler.postDelayed({
+                try {
+                    s.sendReport(0, 0, 128, 128, 128, 128)
+                } catch (_: Exception) {
+                }
+            }, 300)
+            status("Enviado: botón A + stick a la derecha. Mira 'Eventos recientes'.")
+        } catch (e: Exception) {
+            status("Error: ${e.message}")
+        }
+    }
+
+    private fun removeVirtualPad() {
+        val s = service ?: return status("Primero pulsa el botón 1.")
+        try {
+            s.destroyPad()
+            status("Control virtual eliminado.")
+        } catch (e: Exception) {
+            status("Error: ${e.message}")
+        }
+    }
+
+    // ---- Interfaz y detector de controles (como en el paso 1) ----
+
+    private fun status(msg: String) {
+        statusText.text = msg
+    }
 
     private fun title(text: String) = TextView(this).apply {
         this.text = text
         textSize = 18f
         typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setOnClickListener { onClick() }
     }
 
     private fun isGamepad(source: Int): Boolean =
@@ -131,5 +266,9 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             return true
         }
         return super.dispatchGenericMotionEvent(event)
+    }
+
+    companion object {
+        private const val REQUEST_CODE = 1001
     }
 }
