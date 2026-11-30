@@ -35,6 +35,23 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private val handler = Handler(Looper.getMainLooper())
 
     private var service: IUserService? = null
+    private var rawOn = false
+
+    private val rawPoller = object : Runnable {
+        override fun run() {
+            val s = service
+            if (rawOn && s != null) {
+                try {
+                    val text = s.rawEvents()
+                    if (text.isNotEmpty()) {
+                        text.trimEnd().split("\n").forEach { log("RAW $it") }
+                    }
+                } catch (_: Exception) {
+                }
+                handler.postDelayed(this, 200)
+            }
+        }
+    }
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, VirtualPadService::class.java.name))
@@ -92,6 +109,8 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             addView(button("2. Diagnóstico y crear control virtual") { createVirtualPad() })
             addView(button("3. Probar: pulsar A y mover stick") { testVirtualPad() })
             addView(button("4. Quitar control virtual") { removeVirtualPad() })
+            addView(button("5. Ver teclas y ejes de los Joy-Con") { showJoyconInfo() })
+            addView(button("6. Visor de eventos crudos (on/off)") { toggleRaw() })
             addView(statusText)
             addView(title("Controles detectados").apply { setPadding(0, margin, 0, 0) })
             addView(devicesText)
@@ -186,6 +205,32 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         try {
             s.destroyPad()
             status("Control virtual eliminado.")
+        } catch (e: Exception) {
+            status("Error: ${e.message}")
+        }
+    }
+
+    private fun showJoyconInfo() {
+        val s = service ?: return status("Primero pulsa el botón 1.")
+        try {
+            status(s.inputInfo())
+        } catch (e: Exception) {
+            status("Error: ${e.message}")
+        }
+    }
+
+    private fun toggleRaw() {
+        val s = service ?: return status("Primero pulsa el botón 1.")
+        try {
+            if (rawOn) {
+                rawOn = false
+                s.stopRaw()
+                status("Visor crudo apagado.")
+            } else {
+                status(s.startRaw() + " Pulsa botones en los Joy-Con.")
+                rawOn = true
+                handler.post(rawPoller)
+            }
         } catch (e: Exception) {
             status("Error: ${e.message}")
         }
