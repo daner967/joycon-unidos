@@ -1,14 +1,11 @@
 package app.joyconunidos
 
 import android.app.Activity
-import android.content.ComponentName
-import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.hardware.input.InputManager
 import android.os.Bundle
 import android.os.Handler
-import android.os.IBinder
 import android.os.Looper
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -17,13 +14,13 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.io.OutputStream
 import kotlin.math.abs
 import rikka.shizuku.Shizuku
 
 /**
- * Paso 2: experimento del control virtual.
- * Objetivo: comprobar si, con Shizuku, podemos crear un control virtual en tu teléfono.
- * Si funciona, aparecerá en "Controles detectados" y reaccionará a la prueba.
+ * Paso 2d: probamos el control virtual con un "ayudante" lanzado por Shizuku.
+ * Botón 1: inicia el ayudante. Botones 2-6: le mandan órdenes.
  */
 class MainActivity : Activity(), InputManager.InputDeviceListener {
 
@@ -34,53 +31,20 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private val lines = ArrayDeque<String>()
     private val handler = Handler(Looper.getMainLooper())
 
-    private var service: IUserService? = null
+    private var helperProcess: Process? = null
+    private var helperOut: OutputStream? = null
+    private var helperReady = false
     private var rawOn = false
-
-    private val rawPoller = object : Runnable {
-        override fun run() {
-            val s = service
-            if (rawOn && s != null) {
-                try {
-                    val text = s.rawEvents()
-                    if (text.isNotEmpty()) {
-                        text.trimEnd().split("\n").forEach { log("RAW $it") }
-                    }
-                } catch (_: Exception) {
-                }
-                handler.postDelayed(this, 200)
-            }
-        }
-    }
-
-    private val userServiceArgs by lazy {
-        Shizuku.UserServiceArgs(ComponentName(packageName, VirtualPadService::class.java.name))
-            .daemon(false)
-            .processNameSuffix("pad")
-            .version(1)
-    }
 
     private val permissionListener =
         Shizuku.OnRequestPermissionResultListener { _, grantResult ->
             if (grantResult == PackageManager.PERMISSION_GRANTED) {
                 status("Permiso de Shizuku concedido.")
-                bindService()
+                startHelper()
             } else {
                 status("Permiso de Shizuku denegado.")
             }
         }
-
-    private val connection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            service = IUserService.Stub.asInterface(binder)
-            runOnUiThread { status("Servicio de Shizuku conectado. Sigue con el botón 2.") }
-        }
-
-        override fun onServiceDisconnected(name: ComponentName?) {
-            service = null
-            runOnUiThread { status("Servicio de Shizuku desconectado.") }
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -106,12 +70,11 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             setPadding(margin, margin, margin, margin)
             addView(title("Paso 2: control virtual"))
             addView(button("1. Conectar con Shizuku") { connectShizuku() })
-            addView(button("2. Diagnóstico y crear control virtual") { createVirtualPad() })
+            addView(button("2. Diagnóstico y crear control virtual") { send("SETUP") })
             addView(button("3. Probar: pulsar A y mover stick") { testVirtualPad() })
-            addView(button("4. Quitar control virtual") { removeVirtualPad() })
-            addView(button("5. Ver teclas y ejes de los Joy-Con") { showJoyconInfo() })
+            addView(button("4. Quitar control virtual") { send("DESTROY") })
+            addView(button("5. Ver teclas y ejes de los Joy-Con") { send("INFO") })
             addView(button("6. Visor de eventos crudos (on/off)") { toggleRaw() })
-            addView(button("7. Diagnóstico por comandos (sin servicio)") { runDiagnostics() })
             addView(statusText)
             addView(title("Controles detectados").apply { setPadding(0, margin, 0, 0) })
             addView(devicesText)
@@ -139,19 +102,14 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     override fun onDestroy() {
         super.onDestroy()
         Shizuku.removeRequestPermissionResultListener(permissionListener)
-        if (service != null) {
-            try {
-                Shizuku.unbindUserService(userServiceArgs, connection, true)
-            } catch (_: Exception) {
-            }
-        }
+        stopHelper()
     }
 
     override fun onInputDeviceAdded(deviceId: Int) = refreshDevices()
     override fun onInputDeviceRemoved(deviceId: Int) = refreshDevices()
     override fun onInputDeviceChanged(deviceId: Int) = refreshDevices()
 
-    // ---- Shizuku y control virtual ----
+    // ---- Shizuku y ayudante ----
 
     private fun connectShizuku() {
         if (!Shizuku.pingBinder()) {
@@ -163,126 +121,135 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             Shizuku.requestPermission(REQUEST_CODE)
             return
         }
-        bindService()
+        startHelper()
     }
 
-    private fun bindService() {
-        if (service != null) {
+    // Shizuku ya no ofrece newProcess de forma pública; lo llamamos por reflexión.
+    private fun newShizukuProcess(cmd: Array<String>): Process {
+        val m = Shizuku::class.java.getDeclaredMethod(
+            "newProcess",
+            Array<String>::class.java,
+            Array<String>::class.java,
+            String::class.java
+        )
+        m.isAccessible = true
+        return m.invoke(null, cmd, null, null) as Process
+    }
+
+    private fun startHelper() {
+        if (helperProcess != null && helperReady) {
             status("Ya estás conectado. Sigue con el botón 2.")
             return
         }
-        try {
-            Shizuku.bindUserService(userServiceArgs, connection)
-            status("Shizuku v${Shizuku.getVersion()} (uid ${Shizuku.getUid()}). Conectando con el servicio…")
-            handler.postDelayed({
-                if (service == null) {
-                    status("Sigue sin conectar tras 8 segundos. Pulsa el botón 7 y cuéntame qué sale.")
+        stopHelper()
+        status("Iniciando el ayudante con Shizuku…")
+        val apk = applicationInfo.sourceDir
+        Thread {
+            try {
+                val cmd = "CLASSPATH='$apk' exec app_process /system/bin app.joyconunidos.Helper"
+                val p = newShizukuProcess(arrayOf("sh", "-c", cmd))
+                helperProcess = p
+                helperOut = p.outputStream
+                Thread {
+                    try {
+                        p.inputStream.bufferedReader().forEachLine { l ->
+                            runOnUiThread { onHelperLine(l) }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    runOnUiThread { onHelperClosed(p) }
+                }.start()
+                Thread {
+                    try {
+                        p.errorStream.bufferedReader().forEachLine { l ->
+                            runOnUiThread { log("ERR $l") }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }.start()
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    status("No se pudo iniciar el ayudante: ${e.javaClass.simpleName}: ${e.message}")
                 }
-            }, 8000)
-        } catch (e: Throwable) {
-            status("No se pudo conectar: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }.start()
+        handler.postDelayed({
+            if (!helperReady) {
+                status("El ayudante no respondió en 8 segundos. Mira las líneas ERR en 'Eventos recientes' y cuéntame.")
+            }
+        }, 8000)
+    }
+
+    private fun stopHelper() {
+        try {
+            helperOut?.write("QUIT\n".toByteArray())
+            helperOut?.flush()
+        } catch (_: Exception) {
+        }
+        try {
+            helperProcess?.destroy()
+        } catch (_: Exception) {
+        }
+        helperProcess = null
+        helperOut = null
+        helperReady = false
+        rawOn = false
+    }
+
+    private fun onHelperLine(line: String) {
+        val text = line.replace("\\n", "\n")
+        when {
+            text.startsWith("RAW ") -> log(text)
+            text.startsWith("READY") -> {
+                helperReady = true
+                status("Ayudante listo (${text.removePrefix("READY ").trim()}). Sigue con el botón 2.")
+            }
+            else -> status(text)
         }
     }
 
-    private fun createVirtualPad() {
-        val s = service ?: return status("Primero pulsa el botón 1.")
-        try {
-            status(s.diagnose() + "\n" + s.createPad())
+    private fun onHelperClosed(p: Process) {
+        if (helperProcess === p) {
+            helperProcess = null
+            helperOut = null
+            helperReady = false
+            rawOn = false
+            status("El ayudante se cerró. Pulsa el botón 1 para iniciarlo de nuevo.")
+        }
+    }
+
+    private fun send(cmd: String): Boolean {
+        val out = helperOut
+        if (out == null || !helperReady) {
+            status("Primero pulsa el botón 1 y espera a que diga 'Ayudante listo'.")
+            return false
+        }
+        return try {
+            out.write((cmd + "\n").toByteArray())
+            out.flush()
+            true
         } catch (e: Exception) {
-            status("Error: ${e.message}")
+            status("Error al enviar al ayudante: ${e.message}")
+            false
         }
     }
 
     private fun testVirtualPad() {
-        val s = service ?: return status("Primero pulsa el botón 1.")
-        try {
-            // Botón A pulsado y stick izquierdo a la derecha.
-            s.sendReport(0x0001, 0, 255, 128, 128, 128)
-            handler.postDelayed({
-                try {
-                    s.sendReport(0, 0, 128, 128, 128, 128)
-                } catch (_: Exception) {
-                }
-            }, 300)
-            status("Enviado: botón A + stick a la derecha. Mira 'Eventos recientes'.")
-        } catch (e: Exception) {
-            status("Error: ${e.message}")
-        }
-    }
-
-    private fun removeVirtualPad() {
-        val s = service ?: return status("Primero pulsa el botón 1.")
-        try {
-            s.destroyPad()
-            status("Control virtual eliminado.")
-        } catch (e: Exception) {
-            status("Error: ${e.message}")
-        }
-    }
-
-    // Ejecuta un comando como usuario "shell" a través de Shizuku, sin usar el servicio.
-    private fun runShell(command: String): String {
-        return try {
-            val m = Shizuku::class.java.getDeclaredMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java
-            )
-            m.isAccessible = true
-            val p = m.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
-            val out = p.inputStream.bufferedReader().readText()
-            val err = p.errorStream.bufferedReader().readText()
-            p.waitFor()
-            (out + err).take(3500)
-        } catch (e: Throwable) {
-            "ERROR: ${e.javaClass.simpleName}: ${e.message}"
-        }
-    }
-
-    private fun runDiagnostics() {
-        if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-            status("Primero pulsa el botón 1 y concede el permiso a Shizuku.")
-            return
-        }
-        status("Ejecutando diagnóstico…")
-        Thread {
-            val cmd = "echo '== quién soy =='; id; " +
-                "echo '== dispositivos virtuales =='; ls -l /dev/uhid /dev/uinput 2>&1; " +
-                "echo '== registro del sistema =='; " +
-                "logcat -d -t 800 2>&1 | grep -iE -A6 'FATAL EXCEPTION|shizuku|joyconunidos' | tail -n 40"
-            val out = runShell(cmd)
-            runOnUiThread { status(out) }
-        }.start()
-    }
-
-    private fun showJoyconInfo() {
-        val s = service ?: return status("Primero pulsa el botón 1.")
-        try {
-            status(s.inputInfo())
-        } catch (e: Exception) {
-            status("Error: ${e.message}")
-        }
+        // Botón A pulsado y stick izquierdo a la derecha; a los 300 ms se suelta.
+        if (!send("REPORT 1 0 255 128 128 128")) return
+        handler.postDelayed({ send("REPORT 0 0 128 128 128 128") }, 300)
+        status("Enviado: botón A + stick a la derecha. Mira 'Eventos recientes'.")
     }
 
     private fun toggleRaw() {
-        val s = service ?: return status("Primero pulsa el botón 1.")
-        try {
-            if (rawOn) {
-                rawOn = false
-                s.stopRaw()
-                status("Visor crudo apagado.")
-            } else {
-                status(s.startRaw() + " Pulsa botones en los Joy-Con.")
-                rawOn = true
-                handler.post(rawPoller)
-            }
-        } catch (e: Exception) {
-            status("Error: ${e.message}")
+        if (rawOn) {
+            if (send("RAW_STOP")) rawOn = false
+        } else {
+            if (send("RAW_START")) rawOn = true
         }
     }
 
-    // ---- Interfaz y detector de controles (como en el paso 1) ----
+    // ---- Interfaz y detector de controles ----
 
     private fun status(msg: String) {
         statusText.text = msg

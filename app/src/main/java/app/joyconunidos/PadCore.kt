@@ -5,34 +5,24 @@ import java.io.FileInputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.system.exitProcess
 
 /**
- * Este código corre en un proceso aparte con permisos de "shell" (lo lanza Shizuku).
- * - Crea un control virtual escribiendo en /dev/uhid.
- * - Lee los eventos crudos de los Joy-Con en /dev/input para diagnóstico.
+ * Lógica que corre dentro del "ayudante" (proceso con permisos de shell):
+ * - crea un control virtual escribiendo en /dev/uhid;
+ * - lee los eventos crudos de los Joy-Con en /dev/input para diagnóstico.
  */
-class VirtualPadService : IUserService.Stub() {
+class PadCore {
 
     private var uhid: RandomAccessFile? = null
     private val lock = Any()
     private val buf = ByteArray(EVENT_SIZE)
 
-    private val rawLock = Any()
-    private val rawBuf = StringBuilder()
-    @Volatile private var rawGen = 0
+    @Volatile
+    private var rawGen = 0
 
-    override fun destroy() {
-        stopRaw()
-        destroyPad()
-        exitProcess(0)
-    }
-
-    override fun exit() = destroy()
-
-    override fun diagnose(): String {
+    fun diagnose(): String {
         val sb = StringBuilder()
-        sb.append("Proceso con uid=${android.os.Process.myUid()} (2000 = shell)\n")
+        sb.append("Ayudante con uid=${android.os.Process.myUid()} (2000 = shell)\n")
         for (path in listOf("/dev/uhid", "/dev/uinput")) {
             val f = File(path)
             sb.append("$path: existe=${f.exists()} escribible=${f.canWrite()}\n")
@@ -42,7 +32,7 @@ class VirtualPadService : IUserService.Stub() {
 
     // ---------------- Control virtual ----------------
 
-    override fun createPad(): String = synchronized(lock) { doCreate() }
+    fun createPad(): String = synchronized(lock) { doCreate() }
 
     private fun doCreate(): String {
         if (uhid != null) return "El control virtual ya existe."
@@ -69,7 +59,7 @@ class VirtualPadService : IUserService.Stub() {
     }
 
     // Formato del reporte (7 bytes): 2 de botones, 1 de cruceta, 4 de ejes (X, Y, Z, Rz).
-    override fun sendReport(buttons: Int, hat: Int, x: Int, y: Int, z: Int, rz: Int) {
+    fun sendReport(buttons: Int, hat: Int, x: Int, y: Int, z: Int, rz: Int) {
         synchronized(lock) {
             val f = uhid ?: return
             clearBuf()
@@ -89,7 +79,7 @@ class VirtualPadService : IUserService.Stub() {
         }
     }
 
-    override fun destroyPad() {
+    fun destroyPad() {
         synchronized(lock) {
             val f = uhid ?: return
             try {
@@ -125,7 +115,7 @@ class VirtualPadService : IUserService.Stub() {
     // ---------------- Diagnóstico de los Joy-Con ----------------
 
     /** Lista qué teclas y ejes declara el sistema para cada Joy-Con. */
-    override fun inputInfo(): String {
+    fun inputInfo(): String {
         return try {
             val sb = StringBuilder()
             for (block in joyconBlocks()) {
@@ -165,10 +155,9 @@ class VirtualPadService : IUserService.Stub() {
         return out.joinToString(" ")
     }
 
-    /** Empieza a leer los eventos crudos de cada Joy-Con. */
-    override fun startRaw(): String {
+    /** Empieza a leer los eventos crudos de cada Joy-Con; cada evento se entrega con [emit]. */
+    fun startRaw(emit: (String) -> Unit): String {
         val gen = ++rawGen
-        synchronized(rawLock) { rawBuf.setLength(0) }
         return try {
             var n = 0
             for (block in joyconBlocks()) {
@@ -179,34 +168,20 @@ class VirtualPadService : IUserService.Stub() {
                     name.contains("(R)") -> "R"
                     else -> name
                 }
-                startReader(label, "/dev/input/$event", gen)
+                startReader(label, "/dev/input/$event", gen, emit)
                 n++
             }
-            if (n == 0) "No encontré Joy-Con conectados." else "Leyendo $n dispositivo(s)."
+            if (n == 0) "No encontré Joy-Con conectados." else "Visor crudo activo en $n dispositivo(s). Pulsa botones en los Joy-Con."
         } catch (e: Exception) {
             "ERROR: ${e.javaClass.simpleName}: ${e.message}"
         }
     }
 
-    override fun stopRaw() {
+    fun stopRaw() {
         rawGen++
     }
 
-    /** Devuelve (y borra) las líneas nuevas de eventos crudos. */
-    override fun rawEvents(): String = synchronized(rawLock) {
-        val s = rawBuf.toString()
-        rawBuf.setLength(0)
-        s
-    }
-
-    private fun addRaw(line: String) {
-        synchronized(rawLock) {
-            if (rawBuf.length > 8000) rawBuf.delete(0, 4000)
-            rawBuf.append(line).append('\n')
-        }
-    }
-
-    private fun startReader(label: String, path: String, gen: Int) {
+    private fun startReader(label: String, path: String, gen: Int, emit: (String) -> Unit) {
         Thread {
             val size = if (android.os.Process.is64Bit()) 24 else 16
             val off = size - 8                      // después de la marca de tiempo
@@ -227,19 +202,19 @@ class VirtualPadService : IUserService.Stub() {
                         val code = bb.getShort(off + 2).toInt() and 0xFFFF
                         val value = bb.getInt(off + 4)
                         if (type == 1) {                       // botón
-                            addRaw("$label KEY ${KEY_NAMES[code] ?: ("0x" + code.toString(16))}=$value")
+                            emit("$label KEY ${KEY_NAMES[code] ?: ("0x" + code.toString(16))}=$value")
                         } else if (type == 3) {                // eje
                             val prev = last[code] ?: Int.MIN_VALUE
                             val esCruceta = code == 0x10 || code == 0x11
                             if (esCruceta || prev == Int.MIN_VALUE || Math.abs(value - prev) >= 20) {
                                 last[code] = value
-                                addRaw("$label ABS ${ABS_NAMES[code] ?: ("0x" + code.toString(16))}=$value")
+                                emit("$label ABS ${ABS_NAMES[code] ?: ("0x" + code.toString(16))}=$value")
                             }
                         }
                     }
                 }
             } catch (e: Exception) {
-                addRaw("$label ERROR leyendo $path: ${e.javaClass.simpleName}: ${e.message}")
+                emit("$label ERROR leyendo $path: ${e.javaClass.simpleName}: ${e.message}")
             }
         }.apply {
             isDaemon = true

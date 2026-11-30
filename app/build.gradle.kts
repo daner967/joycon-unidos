@@ -11,12 +11,8 @@ android {
         applicationId = "app.joyconunidos"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2"
-    }
-
-    buildFeatures {
-        aidl = true
+        versionCode = 3
+        versionName = "0.3"
     }
 
     compileOptions {
