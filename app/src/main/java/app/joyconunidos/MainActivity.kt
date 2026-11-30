@@ -111,6 +111,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             addView(button("4. Quitar control virtual") { removeVirtualPad() })
             addView(button("5. Ver teclas y ejes de los Joy-Con") { showJoyconInfo() })
             addView(button("6. Visor de eventos crudos (on/off)") { toggleRaw() })
+            addView(button("7. Diagnóstico por comandos (sin servicio)") { runDiagnostics() })
             addView(statusText)
             addView(title("Controles detectados").apply { setPadding(0, margin, 0, 0) })
             addView(devicesText)
@@ -170,8 +171,17 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             status("Ya estás conectado. Sigue con el botón 2.")
             return
         }
-        Shizuku.bindUserService(userServiceArgs, connection)
-        status("Conectando con el servicio…")
+        try {
+            Shizuku.bindUserService(userServiceArgs, connection)
+            status("Shizuku v${Shizuku.getVersion()} (uid ${Shizuku.getUid()}). Conectando con el servicio…")
+            handler.postDelayed({
+                if (service == null) {
+                    status("Sigue sin conectar tras 8 segundos. Pulsa el botón 7 y cuéntame qué sale.")
+                }
+            }, 8000)
+        } catch (e: Throwable) {
+            status("No se pudo conectar: ${e.javaClass.simpleName}: ${e.message}")
+        }
     }
 
     private fun createVirtualPad() {
@@ -208,6 +218,42 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         } catch (e: Exception) {
             status("Error: ${e.message}")
         }
+    }
+
+    // Ejecuta un comando como usuario "shell" a través de Shizuku, sin usar el servicio.
+    private fun runShell(command: String): String {
+        return try {
+            val m = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            )
+            m.isAccessible = true
+            val p = m.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
+            val out = p.inputStream.bufferedReader().readText()
+            val err = p.errorStream.bufferedReader().readText()
+            p.waitFor()
+            (out + err).take(3500)
+        } catch (e: Throwable) {
+            "ERROR: ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    private fun runDiagnostics() {
+        if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            status("Primero pulsa el botón 1 y concede el permiso a Shizuku.")
+            return
+        }
+        status("Ejecutando diagnóstico…")
+        Thread {
+            val cmd = "echo '== quién soy =='; id; " +
+                "echo '== dispositivos virtuales =='; ls -l /dev/uhid /dev/uinput 2>&1; " +
+                "echo '== registro del sistema =='; " +
+                "logcat -d -t 800 2>&1 | grep -iE -A6 'FATAL EXCEPTION|shizuku|joyconunidos' | tail -n 40"
+            val out = runShell(cmd)
+            runOnUiThread { status(out) }
+        }.start()
     }
 
     private fun showJoyconInfo() {
