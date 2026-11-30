@@ -114,45 +114,44 @@ class PadCore {
 
     // ---------------- Diagnóstico de los Joy-Con ----------------
 
-    /** Lista qué teclas y ejes declara el sistema para cada Joy-Con. */
+    private class Dev(val name: String, val path: String, val text: String)
+
+    /** Busca los Joy-Con con el comando getevent (este teléfono no deja leer /proc/bus/input/devices). */
+    private fun joyconDevices(): List<Dev> {
+        val p = ProcessBuilder("getevent", "-pl").redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().use { it.readText() }
+        p.waitFor()
+        val devs = ArrayList<Dev>()
+        for (part in out.split(Regex("(?m)^add device \\d+: "))) {
+            val path = Regex("^(/dev/input/event\\d+)").find(part)?.groupValues?.get(1) ?: continue
+            val name = Regex("name:\\s+\"(.*)\"").find(part)?.groupValues?.get(1) ?: continue
+            if (name.contains("Joy-Con", ignoreCase = true)) devs.add(Dev(name, path, part.trim()))
+        }
+        return devs
+    }
+
+    /** Lista los Joy-Con y qué teclas y ejes declara el sistema para cada uno. */
     fun inputInfo(): String {
         return try {
-            val sb = StringBuilder()
-            for (block in joyconBlocks()) {
-                val name = Regex("N: Name=\"(.*)\"").find(block)?.groupValues?.get(1) ?: "?"
-                val handlers = Regex("H: Handlers=(.*)").find(block)?.groupValues?.get(1) ?: "?"
-                val keys = Regex("B: KEY=(.*)").find(block)?.groupValues?.get(1)
-                val abs = Regex("B: ABS=(.*)").find(block)?.groupValues?.get(1)
-                sb.append("• $name\n  handlers: $handlers\n")
-                sb.append("  teclas: ${decodeBits(keys, KEY_NAMES)}\n")
-                sb.append("  ejes: ${decodeBits(abs, ABS_NAMES)}\n")
+            val devs = joyconDevices()
+            if (devs.isEmpty()) {
+                "No encontré Joy-Con conectados."
+            } else {
+                val sb = StringBuilder()
+                sb.append("Dispositivos: ")
+                sb.append(devs.joinToString(", ") { "${it.name} [${it.path.substringAfterLast('/')}]" })
+                sb.append("\n")
+                for (d in devs) {
+                    if (d.name.contains("IMU", ignoreCase = true)) continue
+                    sb.append("\n")
+                    sb.append(d.text.replace(Regex("\\s*input props:[\\s\\S]*"), ""))
+                    sb.append("\n")
+                }
+                sb.toString()
             }
-            if (sb.isEmpty()) "No encontré Joy-Con conectados." else sb.toString()
         } catch (e: Exception) {
             "ERROR: ${e.javaClass.simpleName}: ${e.message}"
         }
-    }
-
-    private fun joyconBlocks(): List<String> {
-        val text = FileInputStream("/proc/bus/input/devices").bufferedReader().use { it.readText() }
-        return text.trim().split("\n\n").filter { it.contains("Vendor=057e", ignoreCase = true) }
-    }
-
-    private fun decodeBits(words: String?, names: Map<Int, String>): String {
-        if (words.isNullOrBlank()) return "(ninguno)"
-        val bits = if (android.os.Process.is64Bit() || android.os.Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()) 64 else 32
-        val parts = words.trim().split(" ").reversed()   // la palabra menos significativa va al final
-        val out = ArrayList<String>()
-        for ((i, w) in parts.withIndex()) {
-            val v = java.lang.Long.parseUnsignedLong(w, 16)
-            for (b in 0 until bits) {
-                if (((v ushr b) and 1L) == 1L) {
-                    val code = i * bits + b
-                    out.add(names[code] ?: ("0x" + code.toString(16)))
-                }
-            }
-        }
-        return out.joinToString(" ")
     }
 
     /** Empieza a leer los eventos crudos de cada Joy-Con; cada evento se entrega con [emit]. */
@@ -160,18 +159,21 @@ class PadCore {
         val gen = ++rawGen
         return try {
             var n = 0
-            for (block in joyconBlocks()) {
-                val name = Regex("N: Name=\"(.*)\"").find(block)?.groupValues?.get(1) ?: "?"
-                val event = Regex("event\\d+").find(block)?.value ?: continue
+            for (d in joyconDevices()) {
+                if (d.name.contains("IMU", ignoreCase = true)) continue
                 val label = when {
-                    name.contains("(L)") -> "L"
-                    name.contains("(R)") -> "R"
-                    else -> name
+                    d.name.contains("Left", ignoreCase = true) -> "L"
+                    d.name.contains("Right", ignoreCase = true) -> "R"
+                    else -> d.name
                 }
-                startReader(label, "/dev/input/$event", gen, emit)
+                startReader(label, d.path, gen, emit)
                 n++
             }
-            if (n == 0) "No encontré Joy-Con conectados." else "Visor crudo activo en $n dispositivo(s). Pulsa botones en los Joy-Con."
+            if (n == 0) {
+                "No encontré Joy-Con conectados."
+            } else {
+                "Visor crudo activo en $n dispositivo(s). Pulsa botones en los Joy-Con."
+            }
         } catch (e: Exception) {
             "ERROR: ${e.javaClass.simpleName}: ${e.message}"
         }
@@ -206,7 +208,7 @@ class PadCore {
                         } else if (type == 3) {                // eje
                             val prev = last[code] ?: Int.MIN_VALUE
                             val esCruceta = code == 0x10 || code == 0x11
-                            if (esCruceta || prev == Int.MIN_VALUE || Math.abs(value - prev) >= 20) {
+                            if (esCruceta || prev == Int.MIN_VALUE || Math.abs(value - prev) >= 3000) {
                                 last[code] = value
                                 emit("$label ABS ${ABS_NAMES[code] ?: ("0x" + code.toString(16))}=$value")
                             }
